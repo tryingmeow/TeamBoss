@@ -364,12 +364,89 @@ def member_seat_usage_from_members_data(members_data: Any) -> MemberSeatUsage | 
     return member_seat_usage_from_members(members_data.get("members"))
 
 
+def member_seat_type_counts(members: Any) -> dict[str, int] | None:
+    """完整成员名单里每个席位类型的在用人数（没带类型 = default）。名单不是列表 → None。"""
+    if not isinstance(members, list):
+        return None
+    counts: dict[str, int] = {}
+    for item in members:
+        if not isinstance(item, dict) or item.get("status", "active") != "active":
+            continue
+        raw = item.get("seat_type")
+        key = raw.strip() if isinstance(raw, str) and raw.strip() else DEFAULT_SEAT_TYPE
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def reconcile_capacity_snapshot(
+    seat_capacity_json: Any,
+    seat_type_counts_json: Any,
+    members: Any,
+) -> dict[str, Any]:
+    """只刷新了成员名单时，让缓存的分类型快照跟上名单里的人数变化。
+
+    ``seat_capacity`` / ``seat_type_counts`` 是上一次拉订阅时的快照；之后踢人或有人加入，
+    只刷成员名单的路径（成员刷新、member_watch）会改 chatgpt_count，快照却还是旧的，
+    界面就会出现「0 / 1 在用/已付」却显示已满。这里按快照里的人数和名单里的人数之差，
+    同步改 ``seat_type_counts`` 和每个类型的 ``available``（夹在 [0, paid − 现在在用]）。
+    只是缓存预筛；真正邀请前仍会现拉上游复核。没有快照、读不懂或人数没变 → 返回 {}。
+    """
+    new_counts = member_seat_type_counts(members)
+    old_counts = cached_seat_type_counts(seat_type_counts_json)
+    if new_counts is None or not old_counts:
+        return {}
+    merged = {key: new_counts.get(key, 0) for key in old_counts}
+    for key, value in new_counts.items():
+        merged.setdefault(key, value)
+    if merged == old_counts:
+        return {}
+    updates: dict[str, Any] = {"seat_type_counts_json": json.dumps(merged, sort_keys=True)}
+    entries = cached_seat_capacity(seat_capacity_json)
+    if entries:
+        changed = False
+        for seat_type, entry in entries.items():
+            if seat_type not in old_counts:
+                continue
+            delta = old_counts[seat_type] - merged.get(seat_type, 0)
+            if delta == 0:
+                continue
+            ceiling = max(0, entry["paid"] - merged.get(seat_type, 0))
+            entry["available"] = max(0, min(ceiling, entry["available"] + delta))
+            changed = True
+        if changed:
+            updates["seat_capacity_json"] = json.dumps(entries, sort_keys=True)
+    return updates
+
+
+def reconcile_capacity_snapshot_sync(conn: Any, team_id: str, members: Any) -> None:
+    """同步连接版：读出当前快照、对齐后只在快照没被别人改过时写回（不 commit）。"""
+    row = conn.execute(
+        "SELECT seat_capacity_json, seat_type_counts_json FROM teams WHERE id = ?", (team_id,)
+    ).fetchone()
+    if not row:
+        return
+    old_capacity, old_counts = row[0], row[1]
+    updates = reconcile_capacity_snapshot(old_capacity, old_counts, members)
+    if not updates:
+        return
+    set_clause = ", ".join(f"{key} = ?" for key in updates)
+    conn.execute(
+        f"""UPDATE teams SET {set_clause}
+            WHERE id = ? AND seat_capacity_json IS ? AND seat_type_counts_json IS ?""",
+        [*updates.values(), team_id, old_capacity, old_counts],
+    )
+
+
 async def update_member_seat_usage_cache(team_id: str, members: Any) -> MemberSeatUsage | None:
     usage = member_seat_usage_from_members(members)
     if usage is None:
         return None
 
     async with get_db() as db:
+        cursor = await db.execute(
+            "SELECT seat_capacity_json, seat_type_counts_json FROM teams WHERE id = ?", (team_id,)
+        )
+        row = await cursor.fetchone()
         await db.execute(
             """UPDATE teams SET
                  seats_in_use = ?,
@@ -378,6 +455,17 @@ async def update_member_seat_usage_cache(team_id: str, members: Any) -> MemberSe
                WHERE id = ?""",
             (usage.seats_in_use_total, usage.codex_count, usage.active_chatgpt, team_id),
         )
+        if row:
+            old_capacity, old_counts = row["seat_capacity_json"], row["seat_type_counts_json"]
+            updates = reconcile_capacity_snapshot(old_capacity, old_counts, members)
+            if updates:
+                set_clause = ", ".join(f"{key} = ?" for key in updates)
+                # 读和写之间如果有人写进了更新的上游快照，就不拿旧快照覆盖它。
+                await db.execute(
+                    f"""UPDATE teams SET {set_clause}
+                        WHERE id = ? AND seat_capacity_json IS ? AND seat_type_counts_json IS ?""",
+                    [*updates.values(), team_id, old_capacity, old_counts],
+                )
         await db.commit()
     return usage
 

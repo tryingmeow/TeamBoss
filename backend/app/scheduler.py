@@ -19,6 +19,7 @@ from .services.snapshot_pages import SnapshotPageAccumulator, SnapshotPageError
 from .services.seat_capacity import (
     chatgpt_count_from_seat_counts,
     member_seat_usage_from_members,
+    reconcile_capacity_snapshot_sync,
     positive_seat_count,
     seat_counts_column_updates,
     seat_type_count_from_seat_counts,
@@ -2000,6 +2001,7 @@ def member_watch_job():
                                 team_id,
                             ),
                         )
+                        reconcile_capacity_snapshot_sync(conn, team_id, cached_members)
                     conn.execute("UPDATE member_watch SET done = 1 WHERE id = ?", (watch_id,))
                     conn.commit()
 

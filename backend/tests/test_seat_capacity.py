@@ -10,7 +10,9 @@ from app.services.seat_capacity import (
     chatgpt_count_from_seat_counts,
     codex_count_from_seat_counts,
     member_seat_usage_from_members_data,
+    reconcile_capacity_snapshot,
 )
+import json
 
 
 class SeatCapacityTest(unittest.TestCase):
@@ -111,6 +113,48 @@ class SeatCapacityTest(unittest.TestCase):
         self.assertEqual(usage.seats_in_use_total, 3)
         self.assertEqual(usage.codex_count, 1)
         self.assertEqual(usage.active_chatgpt, 1)
+
+
+
+class CapacitySnapshotReconcileTest(unittest.TestCase):
+    """Only the member list was refreshed after a kick/join: the per-type snapshot follows it."""
+
+    CAPACITY = json.dumps({
+        "default": {"available": 0, "paid": 1, "renewal_requested": 1},
+        "prolite": {"available": 0, "paid": 0},
+    })
+    COUNTS = json.dumps({"automation": 0, "default": 1, "prolite": 0, "usage_based": 2})
+    CODEX_ONLY = [
+        {"seat_type": "usage_based", "status": "active"},
+        {"seat_type": "usage_based", "status": "active"},
+    ]
+
+    def test_kicked_chatgpt_member_frees_the_cached_seat(self):
+        updates = reconcile_capacity_snapshot(self.CAPACITY, self.COUNTS, self.CODEX_ONLY)
+        self.assertEqual(json.loads(updates["seat_type_counts_json"])["default"], 0)
+        capacity = json.loads(updates["seat_capacity_json"])
+        self.assertEqual(capacity["default"]["available"], 1)
+        self.assertEqual(capacity["default"]["renewal_requested"], 1)
+        self.assertEqual(capacity["prolite"]["available"], 0)
+
+    def test_joined_member_takes_the_cached_seat(self):
+        capacity = json.dumps({"default": {"available": 1, "paid": 1}})
+        counts = json.dumps({"default": 0, "usage_based": 2})
+        members = self.CODEX_ONLY + [{"status": "active"}]
+        updates = reconcile_capacity_snapshot(capacity, counts, members)
+        self.assertEqual(json.loads(updates["seat_capacity_json"])["default"]["available"], 0)
+
+    def test_freed_seats_never_exceed_paid_minus_in_use(self):
+        capacity = json.dumps({"default": {"available": 1, "paid": 1}})
+        counts = json.dumps({"default": 3})
+        updates = reconcile_capacity_snapshot(capacity, counts, [])
+        self.assertEqual(json.loads(updates["seat_capacity_json"])["default"]["available"], 1)
+
+    def test_unchanged_or_unknown_snapshot_is_left_alone(self):
+        same = json.dumps({"automation": 0, "default": 0, "prolite": 0, "usage_based": 2})
+        self.assertEqual(reconcile_capacity_snapshot(self.CAPACITY, same, self.CODEX_ONLY), {})
+        self.assertEqual(reconcile_capacity_snapshot(self.CAPACITY, None, self.CODEX_ONLY), {})
+        self.assertEqual(reconcile_capacity_snapshot(self.CAPACITY, self.COUNTS, None), {})
 
 
 if __name__ == "__main__":
